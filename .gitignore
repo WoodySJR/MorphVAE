@@ -1,0 +1,24 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Experiment outputs & logs
+saved_data/
+trained_models/
+logs/
+/tmp/
+
+# Environment & packaging
+.env
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# OS / IDE artifacts
+.DS_Store
+.idea/
+.vscode/

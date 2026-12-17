@@ -1,134 +1,221 @@
-# This file defines the VAE model architecture. 
+"""
+Task-Conditional Variational Autoencoder architecture for MorphVAE
+(Section 3.2, Figure 2, Equation 1, and Technical Appendix A of Song et al., AAAI 2024).
 
-import torch
-from torch import nn
-from custom_mlp import MLP,Exp
+Generative hierarchy (`task y -> latent h -> voxel x`):
+    y_tilde = Embed_theta(y)
+    h ~ Normal(mu_theta(y_tilde), Sigma_theta(y_tilde))
+    x ~ OneHotCategorical(logits = phi_theta(h))
+
+Approximate posterior (`q_phi(h | x, y)`):
+    h ~ Normal(mu_phi(x, y_tilde), Sigma_phi(x, y_tilde))
+"""
+
+from typing import List, Optional, Tuple
+
 import pyro
 import pyro.distributions as dist
-from pyro.infer import (
-    SVI,
-    JitTrace_ELBO,
-    JitTraceEnum_ELBO,
-    Trace_ELBO,
-    TraceEnum_ELBO,
-    config_enumerate,
-)
-from pyro.optim import Adam
-import numpy as np
+import torch
+from torch import nn
+
+from MorphVAE.custom_mlp import Exp, MLP
+
 
 class VAE(nn.Module):
-    
-    def __init__(self, y_size = 5, x_size = 5, h_size = 5, 
-                hidden_layers_g = [500,], hidden_layers_p = [500,], y_emb=128, h_emb=128, 
-                 config_enum = None, use_cuda = False):
-        
-        # y_size: number of tasks，x_size: shape of the robot design
-        # h_size: unused，hidden_layers: #hidden units and #hidden layers
-        
+    """Multi-task conditional Variational Autoencoder over 2D VSR voxel grids."""
+
+    def __init__(
+        self,
+        y_size: int = 6,
+        x_size: int = 5,
+        num_voxels: int = 5,
+        hidden_layers_g: Optional[List[int]] = None,
+        hidden_layers_p: Optional[List[int]] = None,
+        y_emb: int = 128,
+        h_emb: int = 128,
+        conditional_posterior: bool = True,
+        allow_broadcast: bool = False,
+        use_cuda: bool = False,
+    ) -> None:
         super().__init__()
-        
-        self.y_size = y_size
-        self.x_size = x_size
-        self.h_size = h_size
-        self.hidden_sizes_g = hidden_layers_g
-        self.hidden_sizes_p = hidden_layers_p
-        self.allow_broadcast = config_enum=="parallel"
-        self.use_cuda = use_cuda
-        self.h_emb = h_emb
-        self.y_emb = y_emb
-        
-        self.operator_x = torch.zeros(5*self.x_size**2, 5*self.x_size**2)
-        for i in range(self.x_size**2):
-            self.operator_x[i*5:(i+1)*5,i*5:(i+1)*5] = 1
-        
+
+        self.y_size = int(y_size)
+        self.x_size = int(x_size)
+        self.num_voxels = int(num_voxels)
+        self.num_cells = self.x_size * self.x_size
+        self.x_flat_dim = self.num_cells * self.num_voxels
+
+        self.hidden_sizes_g = list(hidden_layers_g or [128, 128, 128])
+        self.hidden_sizes_p = list(hidden_layers_p or [128, 128, 128])
+        self.y_emb = int(y_emb)
+        self.h_emb = int(h_emb)
+        self.conditional_posterior = bool(conditional_posterior)
+        self.allow_broadcast = bool(allow_broadcast)
+        self.use_cuda = bool(use_cuda) and torch.cuda.is_available()
+
         self.setup_networks()
-    
-    # construct encoders and decoders
-    def setup_networks(self):
-        hidden_sizes_g = self.hidden_sizes_g
-        hidden_sizes_p = self.hidden_sizes_p
-        
-        # posterior: voxels & latents -> task (not used, since task type is given during inference)
-        self.encoder_y = MLP([5*self.x_size**2+self.h_emb]+hidden_sizes_p+[self.y_size],
-                            activation=nn.ReLU,
-                            output_activation=None,
-                            allow_broadcast=self.allow_broadcast,
-                            use_cuda=self.use_cuda)
-        
-        # posterior: voxels -> latents
-        self.encoder_h = MLP([5*self.x_size**2]+hidden_sizes_p+[[self.h_emb, self.h_emb]],
-                            activation=nn.ReLU,
-                            output_activation=[None, Exp],
-                            allow_broadcast=self.allow_broadcast,
-                            use_cuda=self.use_cuda)
-        
-        # generator: task embedding -> latents
-        self.decoder_h = MLP([self.y_emb]+hidden_sizes_g+[[self.h_emb, self.h_emb]],
-                            activation=nn.ReLU,
-                            output_activation=[None,Exp],
-                            allow_broadcast=self.allow_broadcast,
-                           use_cuda=self.use_cuda)
-        
-        #self.emb_h = torch.rand(self.h_size, self.h_emb,requires_grad=True)
-        
-        # embedding layer for tasks
-        self.emb_y = MLP([3,128], activation=nn.Identity, output_activation=None, 
-                        allow_broadcast=self.allow_broadcast, use_cuda=self.use_cuda)
-        
-        # generator: latents -> voxels
-        self.decoder_x = MLP([self.h_emb]+hidden_sizes_g+[5*self.x_size**2],
-                           activation=nn.ReLU,
-                           output_activation=None,
-                           allow_broadcast=self.allow_broadcast,
-                           use_cuda=self.use_cuda)
-        
-        # enable GPU for faster training
+
+    @property
+    def device(self) -> torch.device:
+        return next(self.parameters()).device
+
+    def setup_networks(self) -> None:
+        # Trainable task embedding layer: one-hot task vector y (dim H) -> y_tilde (dim y_emb)
+        self.emb_y = nn.Linear(self.y_size, self.y_emb, bias=False)
+        nn.init.normal_(self.emb_y.weight, mean=0.0, std=0.1)
+
+        # Generative prior p_theta(h | y): y_tilde -> (mu_theta, sigma_theta)
+        self.decoder_h = MLP(
+            [self.y_emb] + self.hidden_sizes_g + [[self.h_emb, self.h_emb]],
+            activation=nn.ReLU,
+            output_activation=[None, Exp],
+            allow_broadcast=self.allow_broadcast,
+        )
+
+        # Generative voxel decoder p_theta(x | h): h -> (w^2 * 5) categorical logits
+        self.decoder_x = MLP(
+            [self.h_emb] + self.hidden_sizes_g + [self.x_flat_dim],
+            activation=nn.ReLU,
+            output_activation=None,
+            allow_broadcast=self.allow_broadcast,
+        )
+
+        # Approximate posterior q_phi(h | x, y) (or q_phi(h | x) when conditional_posterior=False)
+        enc_in = (
+            [self.x_flat_dim, self.y_emb]
+            if self.conditional_posterior
+            else self.x_flat_dim
+        )
+        self.encoder_h = MLP(
+            [enc_in] + self.hidden_sizes_p + [[self.h_emb, self.h_emb]],
+            activation=nn.ReLU,
+            output_activation=[None, Exp],
+            allow_broadcast=self.allow_broadcast,
+        )
+
         if self.use_cuda:
             self.cuda()
-            
-    # define the generative process
-    @config_enumerate(default="parallel")
-    def model(self, xs, ys=None, hs=None):
-        pyro.module("ss_vae", self)
-        if xs==None:
-            batch_size = 1
-        else:
+
+    def model(
+        self,
+        xs: Optional[torch.Tensor] = None,
+        ys: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pyro generative model `p_theta(x, h | y)`."""
+        pyro.module("morph_vae", self)
+        dev = self.device
+
+        if xs is not None:
+            xs = xs.to(device=dev, dtype=torch.float32)
             batch_size = xs.size(0)
-            
-        with pyro.plate("data"):
-            
-            # task
-            alpha_prior = torch.ones(batch_size, self.y_size)/(1.0*self.y_size)
-            ys = pyro.sample("y", dist.OneHotCategorical(alpha_prior).to_event(1), obs=ys)
-            ys_emb = self.emb_y.forward(ys)
-            
-            # latents
-            loc,scale = self.decoder_h.forward(ys_emb)
+        elif ys is not None:
+            ys = ys.to(device=dev, dtype=torch.float32)
+            batch_size = ys.size(0)
+        else:
+            batch_size = 1
+
+        if ys is not None:
+            ys = ys.to(device=dev, dtype=torch.float32)
+
+        with pyro.plate("data", size=batch_size, dim=-1):
+            alpha_prior = torch.full(
+                (batch_size, self.y_size),
+                1.0 / float(self.y_size),
+                dtype=torch.float32,
+                device=dev,
+            )
+            ys_sample = pyro.sample(
+                "y",
+                dist.OneHotCategorical(probs=alpha_prior),
+                obs=ys,
+            )
+            ys_emb = self.emb_y(ys_sample)
+
+            loc, scale = self.decoder_h(ys_emb)
             hs_emb = pyro.sample("h", dist.Normal(loc, scale).to_event(1))
-           
-            # voxels
-            xs_prob = self.decoder_x.forward([hs_emb])
-            if xs!=None:
-                xs = pyro.sample("xs", dist.OneHotCategorical(logits=xs_prob.reshape(-1,25,5)).to_event(2), obs=xs.reshape(-1,25,5))
+
+            xs_logits = self.decoder_x(hs_emb)
+            obs_xs = (
+                xs.reshape(batch_size, self.num_cells, self.num_voxels)
+                if xs is not None
+                else None
+            )
+            xs_sample = pyro.sample(
+                "xs",
+                dist.OneHotCategorical(
+                    logits=xs_logits.reshape(
+                        batch_size, self.num_cells, self.num_voxels
+                    )
+                ).to_event(1),
+                obs=obs_xs,
+            )
+
+        return (
+            xs_sample.reshape(batch_size, self.x_flat_dim),
+            ys_sample,
+            hs_emb,
+            xs_logits,
+        )
+
+    def guide(
+        self,
+        xs: torch.Tensor,
+        ys: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        """Pyro variational guide `q_phi(h | x, y)`."""
+        pyro.module("morph_vae", self)
+        dev = self.device
+        xs = xs.to(device=dev, dtype=torch.float32)
+        batch_size = xs.size(0)
+
+        if ys is not None:
+            ys = ys.to(device=dev, dtype=torch.float32)
+
+        with pyro.plate("data", size=batch_size, dim=-1):
+            if self.conditional_posterior:
+                if ys is None:
+                    ys = torch.full(
+                        (batch_size, self.y_size),
+                        1.0 / float(self.y_size),
+                        dtype=torch.float32,
+                        device=dev,
+                    )
+                ys_emb = self.emb_y(ys)
+                loc, scale = self.encoder_h([xs, ys_emb])
             else:
-                xs = pyro.sample("xs", dist.OneHotCategorical(logits=xs_prob.reshape(-1,25,5)).to_event(2), obs=None)
-        
-        return (xs.reshape(-1,self.x_size**2*5), ys, hs_emb, xs_prob)  
-        
-    # define the approximate posteriors
-    @config_enumerate(default="parallel")
-    def guide(self, xs, ys=None, hs=None):
-        with pyro.plate("data"):
-            
-            # inference of h (x->h)
-            if hs is None:
-                loc,scale = self.encoder_h.forward(xs)
-                hs_emb = pyro.sample("h", dist.Normal(loc, scale).to_event(1))
-            
-            # inference of y (x+h->y)
-            if ys is None:
-                hs_emb = self.emb_h.forward(hs)
-                alpha = self.encoder_y.forward([xs,hs_emb])
-                ys = pyro.sample("y", dist.OneHotCategorical(logits=alpha).to_event(1)) 
-                
-        return(xs.reshape(-1,self.x_size**2*5), ys, hs_emb)
+                loc, scale = self.encoder_h(xs)
+            hs_emb = pyro.sample("h", dist.Normal(loc, scale).to_event(1))
+
+        return xs.reshape(-1, self.x_flat_dim), ys, hs_emb
+
+    @torch.no_grad()
+    def propose_for_task(
+        self,
+        task_id: int,
+        num_samples: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Sample `num_samples` flattened one-hot morphologies and latent vectors `h`
+        conditioned on `task_id` without tracking gradients.
+        """
+        ys = torch.zeros(
+            (num_samples, self.y_size), dtype=torch.float32, device=self.device
+        )
+        ys[:, int(task_id)] = 1.0
+        xs_vec, _, hs_emb, _ = self.model(xs=None, ys=ys)
+        return xs_vec.detach().cpu(), hs_emb.detach().cpu()
+
+    @torch.no_grad()
+    def infer_latent(
+        self,
+        xs_vec: torch.Tensor,
+        task_id: int,
+    ) -> torch.Tensor:
+        """Infer posterior latent sample `h ~ q_phi(h | x, y)` for externally sampled robots."""
+        batch = xs_vec.size(0)
+        ys = torch.zeros(
+            (batch, self.y_size), dtype=torch.float32, device=self.device
+        )
+        ys[:, int(task_id)] = 1.0
+        _, _, hs_emb = self.guide(xs=xs_vec, ys=ys)
+        return hs_emb.detach().cpu()
